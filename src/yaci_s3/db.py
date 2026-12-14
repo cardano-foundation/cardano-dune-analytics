@@ -149,6 +149,21 @@ class TrackingDB:
         )
         self.conn.commit()
 
+    def record_quality_hold(self, exporter: str, partition_value: str,
+                            row_count: Optional[int], reasons: str):
+        """Record a partition held back by the pre-upload data checks.
+
+        Stored in validation_errors so --retry-failures picks it up as well.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            """INSERT INTO validation_errors
+               (exporter, partition_value, pq_count, error_details, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (exporter, partition_value, row_count, f"quality: {reasons}", now),
+        )
+        self.conn.commit()
+
     def record_upload_error(self, exporter: str, partition_value: str,
                            file_path: str, file_size: int,
                            error_details: str, attempts: int):

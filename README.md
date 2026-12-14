@@ -36,6 +36,8 @@ For deploying to a new production server (with cron + Telegram), see [Deployment
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token for pipeline notifications | (optional) |
 | `TELEGRAM_CHAT_ID` | Telegram chat ID for pipeline notifications | (optional) |
 | `SLACK_WEBHOOK_URL` | Slack incoming webhook URL for pipeline notifications | (optional) |
+| `KOIOS_BASE_URL` | Koios API used by the pre-upload data checks | `https://api.koios.rest/api/v1` |
+| `KOIOS_API_TOKEN` | Optional Koios bearer token (higher rate limits) | (optional) |
 
 ### `exporters.json`
 
@@ -130,6 +132,39 @@ uv run yaci-s3 --exporter block --range 2024-01-01:2024-01-31 --partition 2023-1
 ```
 
 Only partitions that exist locally as Hive-style directories AND match the filter will be processed. Partitions already recorded as uploaded in the tracking DB are still skipped unless you clear the DB entry first.
+
+### Pre-upload Data Checks
+
+Every dune partition is checked **before** it is uploaded. A partition that fails a blocking check is **held back** (not uploaded, recorded in `validation_errors`) and retried automatically on the next run. This guards against the incidents of 25 Nov and 6 Dec 2026 (the source exported a day while it was still in progress) and 5 Dec 2026 (0-byte files next to the real export).
+
+| Check | Applies to | Blocking |
+|---|---|---|
+| Exactly one non-empty parquet file in the folder (0-byte files are ignored) | all | yes |
+| Day has finished (UTC); today's partition is never uploaded | daily | yes |
+| File written after the day ended (an earlier write time means a partial export) | daily | yes |
+| All rows fall inside the day; dense tables have rows until the final hour | daily | yes |
+| Block numbers + tx count per block match Koios | `block` | yes |
+| Tx count per block matches Koios, no duplicate tx | `transaction` | yes |
+| ≥ 99.9% of the day's transactions (Koios) present | `tx_input`, `address_utxo` | yes |
+| Block range within the day's blocks (Koios) | tables with a block column | yes |
+| Treasury / reserves / fees / deposits match Koios `/totals` | `adapot` | yes |
+| Reward total = Koios `total_rewards` of the epoch | `reward` | yes |
+| Stake total = Koios `active_stake` two epochs later | `epoch_stake` | yes, once Koios publishes it |
+
+If Koios is unreachable, the Koios comparisons become warnings and the structural checks (write time, coverage of the day) still block partial files. `sparse` exporters in `exporters.json` (`voting_procedure`, `gov_action_proposal`, `gov_action_proposal_status`) may have no rows and are not expected every day.
+
+```bash
+# Skip the checks (manual use only)
+uv run python -m yaci_s3.cli --exporter block --partition 2026-12-06 --skip-quality
+
+# Replace a partition that was already uploaded (e.g. after the source re-exported a fixed day).
+# The checks still run, so a partial file is still refused.
+uv run python -m yaci_s3.cli --exporter block --partition 2026-12-06 --force --skip-validation
+
+# Write a JSON report of the run (used for the Telegram/Slack summary)
+uv run python -m yaci_s3.cli --dune --report-file /tmp/report.json
+uv run python -m yaci_s3.notify --report /tmp/report.json --print-only
+```
 
 ### Retrying Failures
 
@@ -683,9 +718,9 @@ DST: when CEST falls back to CET in late October, the daily pipeline will fire a
 
 ### Daily pipeline (`daily-pipeline.sh`)
 
-Sequential, with **retry polling** for step 1 and a Telegram/Slack notification at the end. Yaci-store on the source node writes the previous day's parquet around 02:00 UTC; the pipeline starts at 02:00 UTC and retries every 10 minutes (max 2 hours) until step 1 finds new partitions.
+Sequential, with **retry polling** for step 1 and a Telegram/Slack notification at the end. Step 1 retries every 10 minutes (max 2 hours) while any *expected* partition is not in S3 yet: yesterday for daily tables, and the latest finished snapshot for epoch tables (`adapot`/`gov_action_proposal_status`: current epoch, `epoch_stake`: current − 1, `reward`: current − 2). Each attempt writes a JSON report to `logs/reports/<run>/`.
 
-1. **Dune exporters** (13) — `--dune --parallel 4` (`--skip-validation` if `SKIP_PG_VALIDATION=true`)
+1. **Dune exporters** (13) — `--dune --parallel 4 --report-file …` (`--skip-validation` if `SKIP_PG_VALIDATION=true`), with the [pre-upload data checks](#pre-upload-data-checks)
 2. **DRep profile** — `--internal drep_profile --date {yesterday}`
 3. **Off-chain pool data** — `--external off_chain_pool_data` (incremental, watermark-driven)
 4. **DRep dist enriched** — `--hybrid drep_dist_enriched`
@@ -693,7 +728,16 @@ Sequential, with **retry polling** for step 1 and a Telegram/Slack notification 
 
 ### Notifications
 
-Set `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` and/or `SLACK_WEBHOOK_URL` in `.env`. The script sends a summary message at the end of each run, and an error message if any step fails (the failing step name is included).
+Set `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` and/or `SLACK_WEBHOOK_URL` in `.env`. At the end of each run `python -m yaci_s3.notify` merges the step-1 reports and sends one message (Telegram HTML; converted for Slack):
+
+- **Headline**: ✅ all new data verified and uploaded / ⚠️ some partitions NOT uploaded / ❌ errors
+- **📦 Uploaded to S3**: each partition with rows, block range, time coverage and `Koios ✓` when verified; non-blocking warnings underneath
+- **⛔ Held back, NOT uploaded**: each partition with the reason (e.g. `partial export: file written 10:18 UTC, before the day ended; 5,932 of 16,089 tx (Koios)`)
+- **⚠️ Expected but not in S3**: e.g. `address_utxo 2026-12-13: not exported by the source yet`
+- **❌ Errors**: exporter failures such as an unreadable mount
+- **Other steps**: DRep profile, pool data, DRep enriched, manifest
+
+If a step crashes, the existing error message (with the failing step name) is still sent.
 
 ### CloudFront manifest
 

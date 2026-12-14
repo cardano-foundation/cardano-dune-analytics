@@ -3,12 +3,15 @@
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
 from .config import AppConfig
 from .db import TrackingDB
+from .koios import KoiosClient
 from .models import ExporterDef, PartitionInfo, UploadRecord
+from .quality import check_partition, day_bounds
 from .scanner import scan_exporter
 from .uploader import S3Uploader, UPLOAD_MAX_RETRIES
 from .validator import validate_partition
@@ -35,21 +38,35 @@ def process_exporter(
     dry_run: bool = False,
     skip_validation: bool = False,
     partition_filter: Optional[set] = None,
+    koios: Optional[KoiosClient] = None,
+    quality_checks: bool = True,
+    force: bool = False,
+    now: Optional[datetime] = None,
 ) -> dict:
-    """Process a single exporter: scan, validate, upload, track.
+    """Process a single exporter: scan, check, validate, upload, track.
 
-    Returns a summary dict with counts and timing.
+    quality_checks: run the pre-upload data checks (quality.py) and hold back
+        any partition that is partial, empty or does not match Koios.
+    force: re-upload partitions even if they were uploaded before (replaces
+        the S3 object). Only meaningful together with a partition filter.
+
+    Returns a summary dict with counts, timing and per-partition details.
     """
     exporter_start = time.monotonic()
+    now = now or datetime.now(timezone.utc)
 
     summary = {
         "exporter": exporter.name,
+        "partition_type": exporter.partition_type,
         "scanned": 0,
         "skipped_existing": 0,
+        "skipped_unfinished": 0,
         "validated": 0,
         "validation_errors": 0,
+        "held": 0,
         "uploaded": 0,
         "upload_errors": 0,
+        "details": [],
         "timings": {},
     }
 
@@ -68,9 +85,16 @@ def process_exporter(
 
     # Step 2: Filter already uploaded
     t0 = time.monotonic()
-    uploaded_set = db.get_uploaded_partitions(exporter.name)
+    uploaded_set = set() if force else db.get_uploaded_partitions(exporter.name)
     new_partitions = [p for p in partitions if p.partition_value not in uploaded_set]
     summary["skipped_existing"] = len(partitions) - len(new_partitions)
+
+    # Never consider a day that has not finished yet (the source exports the
+    # current day while it is still in progress).
+    if exporter.partition_type == "daily":
+        finished = [p for p in new_partitions if day_bounds(p.partition_value)[1] <= now]
+        summary["skipped_unfinished"] = len(new_partitions) - len(finished)
+        new_partitions = finished
     filter_dur = time.monotonic() - t0
     summary["timings"]["filter"] = filter_dur
     logger.info(
@@ -87,8 +111,34 @@ def process_exporter(
     total_validate_dur = 0.0
     total_upload_dur = 0.0
 
+    total_quality_dur = 0.0
+
     for i, partition in enumerate(new_partitions, 1):
         part_label = f"{exporter.name}/{partition.partition_value}"
+        detail = {
+            "exporter": exporter.name,
+            "partition": partition.partition_value,
+            "partition_type": exporter.partition_type,
+            "file": Path(partition.file_path).name,
+            "file_size": partition.file_size,
+            "forced": force,
+        }
+
+        # Step 2b: Data checks (partial / empty / Koios) -> hold back on failure
+        if quality_checks:
+            t0 = time.monotonic()
+            q = check_partition(partition, exporter, koios, now=now)
+            total_quality_dur += time.monotonic() - t0
+            detail.update(q.to_dict())
+            if not q.ok:
+                logger.warning("[%s] HOLD %s: %s", exporter.name, partition.partition_value, "; ".join(q.reasons))
+                if not dry_run:
+                    db.record_quality_hold(exporter.name, partition.partition_value, q.rows, "; ".join(q.reasons))
+                summary["held"] += 1
+                summary["details"].append({**detail, "status": "held"})
+                continue
+            logger.info("[%s] OK checks %s: %s%s", exporter.name, partition.partition_value, q.summary,
+                        f" | warnings: {'; '.join(q.warnings)}" if q.warnings else "")
 
         # Step 3: Validate
         if not skip_validation:
@@ -106,6 +156,8 @@ def process_exporter(
                 if not dry_run:
                     db.record_validation_error(result)
                 summary["validation_errors"] += 1
+                summary["details"].append({**detail, "status": "held",
+                                           "reasons": [f"PG validation: {result.error_details}"]})
                 continue
 
             logger.info(
@@ -136,6 +188,7 @@ def process_exporter(
                 attempts=UPLOAD_MAX_RETRIES,
             )
             summary["upload_errors"] += 1
+            summary["details"].append({**detail, "status": "upload_failed"})
             continue
 
         size_mb = partition.file_size / (1024 * 1024)
@@ -147,7 +200,7 @@ def process_exporter(
 
         # Step 5: Record in tracking DB (skip in dry-run)
         if not dry_run:
-            row_count = pq_stats.row_count if pq_stats else 0
+            row_count = pq_stats.row_count if pq_stats else (detail.get("rows") or 0)
             min_slot = pq_stats.min_slot if pq_stats else None
             max_slot = pq_stats.max_slot if pq_stats else None
 
@@ -162,18 +215,23 @@ def process_exporter(
                 file_size=partition.file_size,
             ))
         summary["uploaded"] += 1
+        if not dry_run:
+            db.clear_errors_for_partition(exporter.name, partition.partition_value)
+        summary["details"].append({**detail, "status": "dry_run" if dry_run else "uploaded", "s3_key": s3_key})
 
     total_dur = time.monotonic() - exporter_start
+    summary["timings"]["checks"] = total_quality_dur
     summary["timings"]["validate"] = total_validate_dur
     summary["timings"]["upload"] = total_upload_dur
     summary["timings"]["total"] = total_dur
 
     logger.info(
-        "[%s] Complete: %d uploaded, %d errors, %d validation failures | "
-        "scan=%s, validate=%s, upload=%s, total=%s",
+        "[%s] Complete: %d uploaded, %d held, %d errors, %d validation failures | "
+        "scan=%s, checks=%s, validate=%s, upload=%s, total=%s",
         exporter.name,
-        summary["uploaded"], summary["upload_errors"], summary["validation_errors"],
+        summary["uploaded"], summary["held"], summary["upload_errors"], summary["validation_errors"],
         _fmt_duration(scan_dur),
+        _fmt_duration(total_quality_dur),
         _fmt_duration(total_validate_dur),
         _fmt_duration(total_upload_dur),
         _fmt_duration(total_dur),
@@ -189,12 +247,17 @@ def run(
     dry_run: bool = False,
     skip_validation: bool = False,
     partition_filter: Optional[set] = None,
+    quality_checks: bool = True,
+    force: bool = False,
 ):
     """Run the upload pipeline for specified exporters."""
     pipeline_start = time.monotonic()
+    now = datetime.now(timezone.utc)
 
     db = TrackingDB(config.sqlite_path)
     uploader = S3Uploader(config.s3_bucket, aws_profile=config.aws_profile)
+    koios = KoiosClient() if quality_checks else None
+    opts = dict(koios=koios, quality_checks=quality_checks, force=force, now=now)
 
     if exporter_names:
         exporters = []
@@ -225,14 +288,18 @@ def run(
 
     if parallel <= 1:
         for exp in exporters:
-            s = process_exporter(exp, config, db, uploader, dry_run, skip_validation, partition_filter)
+            try:
+                s = process_exporter(exp, config, db, uploader, dry_run, skip_validation, partition_filter, **opts)
+            except Exception as e:
+                logger.error("Exporter '%s' failed: %s", exp.name, e)
+                s = {"exporter": exp.name, "error": str(e)}
             summaries.append(s)
     else:
         with ThreadPoolExecutor(max_workers=parallel) as pool:
             futures = {
                 pool.submit(
                     process_exporter, exp, config,
-                    db, uploader, dry_run, skip_validation, partition_filter,
+                    db, uploader, dry_run, skip_validation, partition_filter, **opts,
                 ): exp.name
                 for exp in exporters
             }
@@ -245,6 +312,7 @@ def run(
                     logger.error("Exporter '%s' failed: %s", name, e)
                     summaries.append({"exporter": name, "error": str(e)})
 
+    expected = expected_partitions(config, db, [e.name for e in exporters], now, summaries)
     db.close()
 
     pipeline_dur = time.monotonic() - pipeline_start
@@ -259,18 +327,91 @@ def run(
         else:
             timings = s.get("timings", {})
             logger.info(
-                "  %-30s scanned=%-3d new=%-3d validated=%-3d errors=%-3d uploaded=%-3d  [%s]",
+                "  %-30s scanned=%-3d new=%-3d validated=%-3d errors=%-3d held=%-3d uploaded=%-3d  [%s]",
                 s["exporter"],
                 s["scanned"],
                 s["scanned"] - s["skipped_existing"],
                 s["validated"],
                 s["validation_errors"],
+                s.get("held", 0),
                 s["uploaded"],
                 _fmt_duration(timings.get("total", 0)),
             )
+    pending = [e for e in expected if e["state"] != "uploaded"]
+    for e in pending:
+        logger.info("  PENDING %s %s: %s", e["exporter"], e["partition"], e["state"])
     logger.info("=" * 70)
 
-    return summaries
+    return {
+        "started_at": now.isoformat(),
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "dry_run": dry_run,
+        "quality_checks": quality_checks,
+        "summaries": summaries,
+        "expected": expected,
+        "pending": len(pending),
+    }
+
+
+# Epoch tables appear with a lag behind the current epoch: a stake snapshot
+# taken in epoch N is exported as epoch_stake N during epoch N+1, rewards
+# earned in N during N+2.
+EPOCH_LAG = {"adapot": 0, "gov_action_proposal_status": 0, "epoch_stake": 1, "reward": 2}
+
+
+def expected_partitions(config: AppConfig, db: TrackingDB, exporter_names: List[str],
+                        now: datetime, summaries: List[dict]) -> List[dict]:
+    """What should be in S3 by now: yesterday for daily tables, the latest
+    finished snapshot for epoch tables. Sparse tables are not expected.
+
+    state: uploaded | held | missing_on_server | error
+    """
+    from datetime import timedelta
+    from .quality import epoch_at
+
+    details = [d for s in summaries for d in s.get("details", [])]
+    held = {(d["exporter"], d["partition"]): d for d in details
+            if d.get("status") in ("held", "upload_failed")}
+    done_now = {(d["exporter"], d["partition"]) for d in details
+                if d.get("status") in ("uploaded", "dry_run")}
+    errors = {s["exporter"]: s["error"] for s in summaries if "error" in s}
+    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    current_epoch = epoch_at(now)
+
+    expected = []
+    for name in exporter_names:
+        exp = config.exporters.get(name)
+        if exp is None or exp.group != "dune" or exp.sparse:
+            continue
+        if exp.partition_type == "daily":
+            partition = yesterday
+        elif name in EPOCH_LAG:
+            partition = str(current_epoch - EPOCH_LAG[name])
+        else:
+            continue
+
+        entry = {"exporter": name, "partition": partition, "partition_type": exp.partition_type}
+        if (name, partition) in done_now or partition in db.get_uploaded_partitions(name):
+            entry["state"] = "uploaded"
+        elif name in errors:
+            entry["state"] = "error"
+            entry["reason"] = errors[name]
+        elif (name, partition) in held:
+            entry["state"] = "held"
+            entry["reason"] = "; ".join(held[(name, partition)].get("reasons", [])) or held[(name, partition)]["status"]
+        else:
+            folder = Path(config.base_data_path) / name / (
+                f"date={partition}" if exp.partition_type == "daily" else f"epoch={partition}")
+            try:
+                present = folder.is_dir() and any(folder.glob("*.parquet"))
+            except OSError as e:
+                present = False
+                entry["reason"] = f"cannot read {folder}: {e}"
+            entry["state"] = "missing_on_server" if not present else "held"
+            entry.setdefault("reason", "not exported by the source yet" if not present
+                             else "file present but not uploaded")
+        expected.append(entry)
+    return expected
 
 
 def retry_failed(
@@ -303,6 +444,7 @@ def retry_failed(
         logger.info("  %s: %s", exp_name, sorted(parts))
 
     uploader = S3Uploader(config.s3_bucket, aws_profile=config.aws_profile)
+    koios = KoiosClient()
     summaries = []
 
     for exporter_name, partition_values in sorted(failures.items()):
@@ -316,6 +458,7 @@ def retry_failed(
             dry_run=dry_run,
             skip_validation=skip_validation,
             partition_filter=partition_values,
+            koios=koios,
         )
         summaries.append(s)
 

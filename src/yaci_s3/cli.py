@@ -63,6 +63,13 @@ def _expand_range(range_str: str) -> list:
 @click.option("--parallel", type=int, default=1, help="Number of concurrent exporters")
 @click.option("--dry-run", is_flag=True, help="Validate only, skip uploads")
 @click.option("--skip-validation", is_flag=True, help="Skip PG validation")
+@click.option("--skip-quality", is_flag=True,
+              help="Skip the pre-upload data checks (partial/empty files, Koios comparison). Manual use only.")
+@click.option("--force", is_flag=True,
+              help="Re-upload partitions that were uploaded before, replacing the S3 object. "
+                   "Requires --exporter and --partition/--range.")
+@click.option("--report-file", type=click.Path(dir_okay=False), default=None,
+              help="Write a JSON report of this run (used for the Telegram/Slack summary)")
 @click.option("--rebuild-tracking", is_flag=True, help="Rebuild SQLite tracking from S3")
 @click.option("--external", "external_name", type=click.Choice(["asset_data", "smart_contract_registry", "off_chain_pool_data"]),
               help="Run a single external exporter")
@@ -93,6 +100,9 @@ def main(
     parallel,
     dry_run,
     skip_validation,
+    skip_quality,
+    force,
+    report_file,
     rebuild_tracking,
     external_name,
     external_all,
@@ -234,15 +244,27 @@ def main(
 
     partition_filter = partition_filter if partition_filter else None
 
+    if force and not (exporter_name and partition_filter):
+        logger.error("--force requires --exporter and --partition/--range (it replaces objects in S3)")
+        sys.exit(1)
+
     from .orchestrator import run
-    run(
+    report = run(
         config=config,
         exporter_names=exporter_names,
         parallel=parallel,
         dry_run=dry_run,
         skip_validation=skip_validation,
         partition_filter=partition_filter,
+        quality_checks=not skip_quality,
+        force=force,
     )
+
+    if report_file and report is not None:
+        import json
+        with open(report_file, "w") as f:
+            json.dump(report, f, indent=2, default=str)
+        logger.info("Report written to %s", report_file)
 
 
 if __name__ == "__main__":

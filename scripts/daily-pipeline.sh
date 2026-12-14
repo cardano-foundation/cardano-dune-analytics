@@ -47,30 +47,38 @@ Check logs at $PROJECT_DIR/logs"' ERR
 echo "=== $(date -u '+%Y-%m-%d %H:%M:%S UTC') | Starting daily pipeline ==="
 
 CURRENT_STEP="1/4 Dune exporters"
-# --- Step 1: Poll for new dune partitions ---
-DUNE_UPLOADED=0
-DUNE_SUMMARY=""
+# --- Step 1: Upload new dune partitions ---
+# Every partition is checked before upload (partial/empty files, Koios
+# comparison); failing partitions are held back. Retry while any expected
+# partition (yesterday / latest epoch) is not in S3 yet.
+REPORT_DIR="$PROJECT_DIR/logs/reports/$(date -u +%Y-%m-%d_%H%M%S)"
+mkdir -p "$REPORT_DIR"
+REPORT_ARGS=()
 for attempt in $(seq 1 $MAX_RETRIES); do
     echo "--- Step 1/4: Dune exporters (attempt $attempt/$MAX_RETRIES) ---"
-    OUTPUT=$(uv run python -m yaci_s3.cli --dune --parallel 4 $SKIP_VALIDATION_FLAG 2>&1)
+    REPORT="$REPORT_DIR/dune-attempt-$attempt.json"
+    RC=0
+    OUTPUT=$(uv run python -m yaci_s3.cli --dune --parallel 4 $SKIP_VALIDATION_FLAG --report-file "$REPORT" 2>&1) || RC=$?
     echo "$OUTPUT"
+    if [ -f "$REPORT" ]; then
+        REPORT_ARGS+=(--report "$REPORT")
+        PENDING=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pending", 0))' "$REPORT" 2>/dev/null || echo 1)
+    else
+        echo "--- Upload step exited with code $RC and wrote no report ---"
+        PENDING=1
+    fi
 
-    # Count uploaded partitions from summary lines
-    UPLOADED=$(echo "$OUTPUT" | grep -oP 'uploaded=\K[0-9]+' | awk '{s+=$1} END {print s+0}')
-
-    if [ "$UPLOADED" -gt 0 ]; then
-        DUNE_UPLOADED=$UPLOADED
-        DUNE_SUMMARY=$(echo "$OUTPUT" | grep -E 'new=[1-9]' | sed 's/.*\] */  /')
-        echo "--- Dune: $UPLOADED partitions uploaded ---"
+    if [ "$PENDING" -eq 0 ]; then
+        echo "--- Dune: all expected partitions are in S3 ---"
         break
     fi
 
     if [ "$attempt" -eq "$MAX_RETRIES" ]; then
-        echo "--- Dune: no new partitions after $MAX_RETRIES attempts ---"
+        echo "--- Dune: $PENDING expected partitions still not in S3 after $MAX_RETRIES attempts ---"
         break
     fi
 
-    echo "--- No new partitions, retrying in 10 minutes... ---"
+    echo "--- $PENDING expected partitions not in S3 yet, retrying in 10 minutes... ---"
     sleep $RETRY_INTERVAL
 done
 
@@ -105,10 +113,10 @@ echo "--- Step 5/5: Update CloudFront manifest ---"
 DURATION=$(duration)
 echo "=== $(date -u '+%Y-%m-%d %H:%M:%S UTC') | Daily pipeline complete ($DURATION) ==="
 
-MSG="*Daily pipeline complete* ($DURATION)
-- Dune: $DUNE_UPLOADED partitions uploaded
-- DRep profile: $DREP_PROFILES profiles
-- Pool data: $POOL_FETCHED new/updated pools
-- DRep enriched: $ENRICHED_COUNT new epochs"
-
-notify "$MSG"
+uv run python -m yaci_s3.notify ${REPORT_ARGS[@]+"${REPORT_ARGS[@]}"} \
+    --duration "$DURATION" \
+    --step "DRep profile=$DREP_PROFILES profiles" \
+    --step "Off-chain pool data=$POOL_FETCHED new/updated pool(s)" \
+    --step "DRep dist enriched=$ENRICHED_COUNT epoch(s) uploaded" \
+    --step "CloudFront manifest=updated" \
+    || echo "--- Notification failed (see above) ---"

@@ -52,6 +52,7 @@ def load_exporters(path: str) -> Dict[str, ExporterDef]:
             slot_column=entry["slot_column"],
             partition_type=entry["partition_type"],
             group=entry.get("group", "dune"),
+            sparse=entry.get("sparse", False),
         )
         exporters[exp.name] = exp
     return exporters
