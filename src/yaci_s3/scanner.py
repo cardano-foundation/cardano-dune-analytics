@@ -3,6 +3,7 @@
 import logging
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List
 
@@ -42,21 +43,29 @@ def scan_exporter(base_path: str, exporter: ExporterDef) -> List[PartitionInfo]:
             continue
 
         parquet_path = entry / expected_file
+        candidate_count = 1
         if not parquet_path.is_file():
-            # Try finding any .parquet file in the directory
-            parquet_files = list(entry.glob("*.parquet"))
-            if parquet_files:
-                parquet_path = parquet_files[0]
-            else:
+            # yaci-store names files ducklake-<uuid>.parquet. The source can leave
+            # 0-byte files from failed exports next to the real one, so ignore
+            # empty files; if none is non-empty, keep an empty one so the quality
+            # check reports it instead of the partition silently disappearing.
+            parquet_files = sorted(entry.glob("*.parquet"))
+            if not parquet_files:
                 logger.debug("No parquet file in %s", entry)
                 continue
+            non_empty = [p for p in parquet_files if p.stat().st_size > 0]
+            candidate_count = len(non_empty)
+            parquet_path = non_empty[0] if non_empty else parquet_files[0]
 
+        stat = parquet_path.stat()
         partitions.append(PartitionInfo(
             exporter=exporter.name,
             partition_value=partition_value,
             partition_type=exporter.partition_type,
             file_path=str(parquet_path),
-            file_size=parquet_path.stat().st_size,
+            file_size=stat.st_size,
+            candidate_count=max(candidate_count, 1),
+            file_mtime=datetime.fromtimestamp(stat.st_mtime, timezone.utc),
         ))
 
     logger.info("Found %d partitions for exporter '%s'", len(partitions), exporter.name)

@@ -1,6 +1,7 @@
 """Data models for yaci-s3."""
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Optional
 
 
@@ -12,6 +13,9 @@ class ExporterDef:
     slot_column: str
     partition_type: str  # "daily" or "epoch"
     group: str = "dune"
+    # Sparse tables may legitimately have no rows (or no file) for a day/epoch,
+    # e.g. no governance votes that day.
+    sparse: bool = False
 
 
 @dataclass
@@ -22,6 +26,12 @@ class PartitionInfo:
     partition_type: str   # "daily" or "epoch"
     file_path: str
     file_size: int = 0
+    # Non-empty parquet files found in the partition folder. More than one means
+    # the source left several exports behind and we cannot tell which is complete.
+    candidate_count: int = 1
+    # When the source wrote the file (UTC). A daily file written before the day
+    # ended is a partial export.
+    file_mtime: Optional[datetime] = None
 
 
 @dataclass
